@@ -1,0 +1,1591 @@
+/************************************
+ MASTER CONFIG
+************************************/
+function doGet(e) {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  logWebhook_(ss, { status: "PING_V2", message: "doGet hit (V2 running)" });
+  return ContentService
+    .createTextOutput("PING OK — V2")
+    .setMimeType(ContentService.MimeType.TEXT);
+}
+
+const WEBHOOK_TOKEN = "YOUR_SECRET_TOKEN";
+
+// IMPORTANT: paste your spreadsheet ID here (the long ID in the URL)
+const SPREADSHEET_ID = "1jr1wMt9dF2WKYDermXb31R8NqBBbiSlOQy7SgFcZYdc";
+
+function norm_(v) {
+  return String(v || "").trim().toLowerCase();
+}
+
+function parseBool_(v) {
+  if (v === true) return true;
+  const s = String(v).trim().toUpperCase();
+  return s === "TRUE" || s === "YES" || s === "Y" || s === "1";
+}
+
+function dateKey_(ss, val) {
+  const d = val instanceof Date ? new Date(val) : new Date(String(val));
+  if (isNaN(d.getTime())) return "";
+  return Utilities.formatDate(d, tz_(ss), "yyyy-MM-dd");
+}
+
+function findTodayIndexFromDaily_(ss, daily) {
+  const cfg = CONFIG;
+  const todayKey = Utilities.formatDate(new Date(), tz_(ss), "yyyy-MM-dd");
+
+  for (let i = 0; i < cfg.DAILY.CHECKBOX_COLS.length; i++) {
+    const headerVal = daily.getRange(1, cfg.DAILY.CHECKBOX_COLS[i]).getValue();
+    const hk = dateKey_(ss, headerVal);
+    if (hk && hk === todayKey) return i;
+  }
+  return -1;
+}
+
+function logWebhook_(ss, obj) {
+  const sh = ss.getSheetByName("WebhookLog");
+  if (!sh) return;
+  sh.appendRow([
+    new Date(),
+    obj.status || "",
+    obj.subject || "",
+    obj.checkedRaw || "",
+    obj.checked || "",
+    obj.message || ""
+  ]);
+}
+
+const CONFIG = {
+  NUM_SUBJECTS: 15,
+  NUM_WEEKS: 12,
+
+  WEEKLY: {
+    SUBJECT_ROW: 5,
+    START_COL: 2,
+    WEEK_LABEL_ROW: 4,
+    OVERRIDE_OFFSET: 1,
+  },
+
+  DAILY: {
+    SUBJECT_ROW: 3,
+    CHECKBOX_COLS: [2,4,6,8,10,12,14,16,18,20,22,24,26,28],
+    DURATION_COLS: [3,5,7,9,11,13,15,17,19,21,23,25,27,29],
+    COMPLETION_ROW: 19
+  },
+
+  TODAY: {
+    SUBJECT_COL: 1,
+    CHECKBOX_COL: 2,
+    DURATION_COL: 3,
+    START_DATA_ROW: 3
+  }
+};
+
+const CALENDAR_CONFIG = {
+  startHour: 18,
+  bufferMinutesBetween: 10,
+  reminderMinutes: 10
+};
+
+/************************************
+ SETTINGS SHEET NAME & CELLS
+************************************/
+
+const SETTINGS_SHEET_NAME = "Settings";
+const LAST_REFRESH_CELL = "A1";
+const PHASE_START_CELL = "A2";
+
+/************************************
+ HELPERS
+************************************/
+function tz_(ss) {
+  return ss.getSpreadsheetTimeZone();
+}
+
+function getCurrentSunday() {
+  const today = new Date();
+  const sunday = new Date(today);
+  sunday.setDate(today.getDate() - today.getDay());
+  sunday.setHours(0, 0, 0, 0);
+  return sunday;
+}
+
+function ensureSettingsSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let settings = ss.getSheetByName(SETTINGS_SHEET_NAME);
+  if (!settings) {
+    settings = ss.insertSheet(SETTINGS_SHEET_NAME);
+  }
+  if (settings.getRange("A1").isBlank()) {
+    settings.getRange("A1").setValue("Last refreshed Sunday");
+  }
+  if (settings.getRange(PHASE_START_CELL).isBlank()) {
+    settings.getRange(PHASE_START_CELL).setValue(getCurrentSunday());
+  }
+  if (settings.getRange("A3").isBlank()) {
+    settings.getRange("A3").setValue("Last Motivation Popup");
+  }
+  settings.getRange(1,1,3,1).setFontWeight("bold");
+  return settings;
+}
+function isNewWeek() {
+  const settings = ensureSettingsSheet();
+  const last = settings.getRange(LAST_REFRESH_CELL).getValue();
+  if (!(last instanceof Date)) return true;
+
+  const lastSunday = new Date(last);
+  lastSunday.setHours(0,0,0,0);
+
+  const currentSunday = getCurrentSunday();
+  return currentSunday.getTime() > lastSunday.getTime();
+}
+
+function dateKey(d) {
+  if (!d) return "";
+  const tz = Session.getScriptTimeZone();
+  return Utilities.formatDate(new Date(d), tz, "yyyy-MM-dd");
+}
+
+function todayKey() {
+  const tz = Session.getScriptTimeZone();
+  return Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+}
+
+function dedupeKey_(ss, subject, checked) {
+  const tz = ss.getSpreadsheetTimeZone();
+  const day = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+  return `DEDUP|${day}|${String(subject).trim().toLowerCase()}|${checked ? "1" : "0"}`;
+}
+
+
+/************************************
+ SMART REFRESH FUNCTIONS
+************************************/
+
+function smartRefresh() {
+  const settings = ensureSettingsSheet();
+  const lastRefreshStr = settings.getRange(LAST_REFRESH_CELL).getValue();
+  const currentSunday = getCurrentSunday();
+
+  let shouldRefresh = true;
+  if (lastRefreshStr instanceof Date) {
+    const lastSunday = new Date(lastRefreshStr);
+    lastSunday.setHours(0,0,0,0);
+    if (currentSunday.getTime() <= lastSunday.getTime()) {
+      shouldRefresh = false;
+    }
+  }
+
+  const ui = SpreadsheetApp.getUi();
+  if (shouldRefresh) {
+    refreshAll();
+    ui.alert("Smart Refresh: Full update performed (new week started).");
+  } else {
+    ui.alert("Smart Refresh: No update needed — current week already loaded.");
+  }
+}
+
+function forceFullRefresh() {
+  refreshAll();
+  SpreadsheetApp.getUi().alert("Force Full Refresh completed.");
+}
+
+/************************************
+ HIDE INACTIVE SUBJECTS (Optimized)
+************************************/
+function hideInactiveSubjects() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!daily) return;
+
+  const cfg = CONFIG;
+  const startRow = cfg.DAILY.SUBJECT_ROW;
+  const numSubjects = cfg.NUM_SUBJECTS;
+  const lastCol = Math.max(...cfg.DAILY.DURATION_COLS);
+
+  // Read all duration columns at once (single API call)
+  const durationValues = daily.getRange(startRow, 1, numSubjects, lastCol).getValues();
+
+  for (let r = 0; r < numSubjects; r++) {
+    let isActive = false;
+    for (let col of cfg.DAILY.DURATION_COLS) {
+      const val = durationValues[r][col - 1]; // zero-based indexing
+      if (val !== "" && val !== null && val !== 0) {
+        isActive = true;
+        break;
+      }
+    }
+
+    const rowNum = startRow + r;
+    if (isActive) {
+      daily.showRows(rowNum);
+    } else {
+      daily.hideRows(rowNum);
+      // Clear checkboxes and durations for inactive rows
+      cfg.DAILY.CHECKBOX_COLS.forEach(c => daily.getRange(rowNum, c).clearContent().clearDataValidations());
+      cfg.DAILY.DURATION_COLS.forEach(d => daily.getRange(rowNum, d).clearContent());
+    }
+  }
+}
+
+
+/************************************
+ CURRICULUM MAP
+************************************/
+
+function getCurriculumMap(sheet) {
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 7).getValues();
+  const map = {};
+
+  data.forEach(row => {
+    const [phase, type, subject, enabled, minutes, days, focus] = row;
+    if (enabled !== true) return;
+
+    const allowedDays = days
+      ? days.toLowerCase().replace(/\s/g, '').split(',')
+      : ['everyday'];
+
+    const key = `${phase}_${type}_${subject}`;
+
+    map[key] = { minutes, days: allowedDays, focus: focus || "" };
+  });
+
+  return map;
+}
+
+
+/************************************
+ WEEK LABELS
+************************************/
+
+function writeWeekLabels(weekly) {
+  const cfg = CONFIG;
+
+  const phaseRow = weekly.getRange(1, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2).getValues()[0];
+
+  const labels = [];
+  for (let w = 0; w < cfg.NUM_WEEKS; w++) {
+    const phase = Number(phaseRow[w * 2]);
+    const globalWeek = (phase - 1) * cfg.NUM_WEEKS + (w + 1);
+    labels.push(`Week #${globalWeek}`, "");
+  }
+
+  weekly.getRange(cfg.WEEKLY.WEEK_LABEL_ROW, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2).setValues([labels]);
+}
+
+/************************************
+ MAIN REFRESH FUNCTION (REPAIRED)
+************************************/
+
+function refreshAll() {
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  const weekly = ss.getSheetByName("Weekly_Plan");
+  const daily = ss.getSheetByName("Daily_Planner");
+  const curriculum = ss.getSheetByName("Curriculum");
+
+  if (!weekly || !daily || !curriculum) {
+    SpreadsheetApp.getUi().alert("Missing required sheet");
+    return;
+  }
+
+  // ----- AUTO PHASE -----
+  autoAdvancePhaseSafe(weekly);
+
+  // ----- CURRICULUM CACHE -----
+  const curriculumMap = getCurriculumMap(curriculum);
+
+  // ----- WEEKLY BUILD -----
+  autoFillWeekly(weekly, curriculumMap);
+  writeWeekLabels(weekly);
+
+  // ----- 🔥 ALWAYS REBUILD DAILY (FIX) -----
+  populateDaily(weekly, daily, curriculumMap);
+  refreshTodayView();
+
+  hideInactiveSubjects();
+
+  // ----- UPDATE SETTINGS -----
+  const settings = ensureSettingsSheet();
+  settings.getRange(LAST_REFRESH_CELL).setValue(getCurrentSunday());
+}
+/************************************
+ APPLY FOCUS NOTES (BATCHED)
+************************************/
+function applyFocusNotes(sheet, col, focusList) {
+  const startRow = CONFIG.DAILY.SUBJECT_ROW;
+  const values = focusList.map(text => [text ? text.trim() : ""]);
+  sheet.getRange(startRow, col, values.length, 1).setNotes(values);
+}
+
+/************************************
+ HEADERS & DATES
+************************************/
+
+function writeDailyHeaders(sheet, dates) {
+  const dateRow = [];
+  const dayRow = [];
+
+  for (let i = 0; i < 14; i++) {
+    dateRow.push(dates[i], dates[i]);
+    const label = dates[i].toLocaleDateString('en-US', { weekday: 'short' });
+    dayRow.push(label, label);
+  }
+
+  sheet.getRange(1, 2, 1, 28).setValues([dateRow]);
+  sheet.getRange(2, 2, 1, 28).setValues([dayRow]);
+}
+
+function getTwoWeekDates() {
+  const today = new Date();
+  const sunday = new Date(today);
+  sunday.setDate(today.getDate() - today.getDay());
+
+  const arr = [];
+  for (let i = 0; i < 14; i++) {
+    const d = new Date(sunday);
+    d.setDate(sunday.getDate() + i);
+    arr.push(d);
+  }
+  return arr;
+}
+
+/************************************
+ TIME-BASED PHASE ADVANCE
+************************************/
+
+function autoAdvancePhaseSafe(weekly) {
+  const cfg = CONFIG;
+  const settings = ensureSettingsSheet();
+  const phaseStartStr = settings.getRange(PHASE_START_CELL).getValue();
+
+  let phaseStart = new Date(phaseStartStr);
+  if (isNaN(phaseStart.getTime())) return;
+
+  const currentSunday = getCurrentSunday();
+  const daysPassed = (currentSunday - phaseStart) / (1000 * 60 * 60 * 24);
+  const weeksPassed = Math.floor(daysPassed / 7);
+
+  const currentPhase = Math.min(Math.floor(weeksPassed / 12) + 1, 4);
+
+  const phaseRange = weekly.getRange(
+    1,
+    cfg.WEEKLY.START_COL,
+    1,
+    cfg.NUM_WEEKS * 2
+  );
+  const phases = phaseRange.getValues()[0];
+
+  let needsUpdate = false;
+  for (let i = 0; i < phases.length; i += 2) {
+    if (Number(phases[i]) !== currentPhase) {
+      phases[i] = currentPhase;
+      needsUpdate = true;
+    }
+  }
+
+  if (needsUpdate) {
+    phaseRange.setValues([phases]);
+  }
+}
+
+/************************************
+DAILY AUTO-REFRESH (FINAL INTEGRATED)
+************************************/
+function dailyAutoRefresh() {
+  smartRefresh();          // Full smart refresh (weekly + daily + streaks)
+  quietSyncToCalendar();   // Fully integrated silent calendar sync
+}
+
+/************************************
+ MENU + STREAK POPUP (FINAL)
+************************************/
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+
+  ui.createMenu('Learning Tools')
+    .addItem('Smart Refresh Tracker (recommended)', 'smartRefresh')
+    .addItem('Force Full Refresh', 'forceFullRefresh')
+    .addItem('Process AppSheet Queue Now', 'processWebhookQueue')
+    .addItem('Sync to Google Calendar', 'syncToCalendar')
+    .addToUi();
+
+  // Update dashboard message
+  writeStreakMotivation();
+
+  // Show popup only once a day
+  const settings = ensureSettingsSheet();
+  const lastPopup = settings.getRange("B3").getValue();
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  if (!(lastPopup instanceof Date) || lastPopup.getTime() < today.getTime()) {
+    const dash = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Dashboard");
+    const message = dash.getRange("A6").getValue();  // Get the current message
+    try {
+      ui.alert(message);
+      settings.getRange("B3").setValue(today);
+    } catch(e) {}  // Silent fail on mobile
+  }
+
+  initTodayView();
+}
+
+/************************************
+SYNC TO CALENDAR MODULE (FINAL INTEGRATED)
+************************************/
+function syncToCalendar() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!daily) {
+    SpreadsheetApp.getUi().alert("Daily_Planner sheet not found!");
+    return;
+  }
+
+  const cfg = CONFIG;
+  const cal = CalendarApp.getDefaultCalendar();
+  const subjects = daily.getRange(cfg.DAILY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1).getValues().flat();
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  let created = 0;
+  let skipped = 0;
+  let logMessage = "";
+
+  for (let i = 0; i < 14; i++) {
+    const cCol = cfg.DAILY.CHECKBOX_COLS[i];
+    const dCol = cfg.DAILY.DURATION_COLS[i];
+
+    const dateHeader = daily.getRange(1, cCol).getValue();
+    let targetDate = null;
+
+    if (dateHeader instanceof Date) targetDate = new Date(dateHeader);
+    else if (typeof dateHeader === "string" && dateHeader.trim()) targetDate = new Date(dateHeader);
+
+    if (!targetDate || isNaN(targetDate.getTime()) || targetDate < today) {
+      skipped++;
+      continue;
+    }
+
+    targetDate.setHours(0,0,0,0);
+    const dateStr = targetDate.toLocaleDateString();
+    logMessage += `For ${dateStr}:\n`;
+
+    const checks = daily.getRange(cfg.DAILY.SUBJECT_ROW, cCol, cfg.NUM_SUBJECTS, 1).getValues().flat();
+    const durations = daily.getRange(cfg.DAILY.SUBJECT_ROW, dCol, cfg.NUM_SUBJECTS, 1).getValues().flat();
+
+    let currentStart = new Date(targetDate);
+    currentStart.setHours(CALENDAR_CONFIG.startHour, 0, 0, 0);
+
+    for (let r = 0; r < cfg.NUM_SUBJECTS; r++) {
+      const durationCell = durations[r];
+      if (!durationCell || checks[r] === true) continue;
+
+      const match = String(durationCell).match(/(\d+)/);
+      if (!match) continue;
+      const minutes = Number(match[1]);
+      if (isNaN(minutes) || minutes <= 0) continue;
+
+      let title = subjects[r].trim();
+      const abbrMatch = String(durationCell).match(/\(L\d+\)/);
+      if (abbrMatch) title += ` ${abbrMatch[0]}`;
+      title += " - Spanish Practice";
+
+      const start = new Date(currentStart);
+      const end = new Date(start.getTime() + minutes * 60000);
+
+      const existing = cal.getEvents(start, end, {search: title});
+      if (existing.length > 0) {
+        skipped++;
+        currentStart = new Date(end.getTime() + CALENDAR_CONFIG.bufferMinutesBetween*60000);
+        continue;
+      }
+
+      let description = "";
+      try { description = daily.getRange(cfg.DAILY.SUBJECT_ROW + r, dCol).getNote() || ""; } 
+      catch(e) {}
+
+      const event = cal.createEvent(title, start, end, {description});
+      if (CALENDAR_CONFIG.reminderMinutes > 0) {
+        event.addPopupReminder(CALENDAR_CONFIG.reminderMinutes);
+      }
+
+      created++;
+      currentStart = new Date(end.getTime() + CALENDAR_CONFIG.bufferMinutesBetween*60000);
+
+      logMessage += `  ${title} (${minutes} min)\n`;
+    }
+
+    if (!logMessage.endsWith("\n")) logMessage += "\n";
+  }
+
+  SpreadsheetApp.getUi().alert(`✅ Calendar Sync Complete!\nCreated: ${created} events\nSkipped: ${skipped}\n\nDetails:\n${logMessage}`);
+}
+
+function quietSyncToCalendar() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!daily) return;
+
+  const cfg = CONFIG;
+  const cal = CalendarApp.getDefaultCalendar();
+  const subjects = daily.getRange(cfg.DAILY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1).getValues().flat();
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  for (let i = 0; i < 14; i++) {
+    const cCol = cfg.DAILY.CHECKBOX_COLS[i];
+    const dCol = cfg.DAILY.DURATION_COLS[i];
+
+    const dateHeader = daily.getRange(1, cCol).getValue();
+    let targetDate = null;
+
+    if (dateHeader instanceof Date) targetDate = new Date(dateHeader);
+    else if (typeof dateHeader === "string" && dateHeader.trim()) targetDate = new Date(dateHeader);
+
+    if (!targetDate || isNaN(targetDate.getTime()) || targetDate < today) continue;
+
+    targetDate.setHours(0,0,0,0);
+
+    const checks = daily.getRange(cfg.DAILY.SUBJECT_ROW, cCol, cfg.NUM_SUBJECTS, 1).getValues().flat();
+    const durations = daily.getRange(cfg.DAILY.SUBJECT_ROW, dCol, cfg.NUM_SUBJECTS, 1).getValues().flat();
+
+    let currentStart = new Date(targetDate);
+    currentStart.setHours(CALENDAR_CONFIG.startHour, 0, 0, 0);
+
+    for (let r = 0; r < cfg.NUM_SUBJECTS; r++) {
+      const durationCell = durations[r];
+      if (!durationCell || checks[r] === true) continue;
+
+      const match = String(durationCell).match(/(\d+)/);
+      if (!match) continue;
+      const minutes = Number(match[1]);
+      if (isNaN(minutes) || minutes <= 0) continue;
+
+      let title = subjects[r].trim();
+      const abbrMatch = String(durationCell).match(/\(L\d+\)/);
+      if (abbrMatch) title += ` ${abbrMatch[0]}`;
+      title += " - Spanish Practice";
+
+      const start = new Date(currentStart);
+      const end = new Date(start.getTime() + minutes * 60000);
+
+      const existing = cal.getEvents(start, end, {search: title});
+      if (existing.length > 0) {
+        currentStart = new Date(end.getTime() + CALENDAR_CONFIG.bufferMinutesBetween*60000);
+        continue;
+      }
+
+      let description = "";
+      try { description = daily.getRange(cfg.DAILY.SUBJECT_ROW + r, dCol).getNote() || ""; }
+      catch(e) {}
+
+      const event = cal.createEvent(title, start, end, {description});
+      if (CALENDAR_CONFIG.reminderMinutes > 0) {
+        event.addPopupReminder(CALENDAR_CONFIG.reminderMinutes);
+      }
+
+      currentStart = new Date(end.getTime() + CALENDAR_CONFIG.bufferMinutesBetween*60000);
+    }
+  }
+}
+
+
+/************************************
+ WEEKLY AUTO-FILL (Optimized + Override-Aware)
+************************************/
+function autoFillWeekly(weekly, curriculum) {
+  const cfg = CONFIG;
+
+  const subjects = weekly
+    .getRange(cfg.WEEKLY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1)
+    .getValues()
+    .flat();
+
+  const phaseRow = weekly
+    .getRange(1, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2)
+    .getValues()[0];
+
+  const typeRow = weekly
+    .getRange(3, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2)
+    .getValues()[0];
+
+  const gridRange = weekly.getRange(
+    cfg.WEEKLY.SUBJECT_ROW,
+    cfg.WEEKLY.START_COL,
+    cfg.NUM_SUBJECTS,
+    cfg.NUM_WEEKS * 2
+  );
+
+  const grid = gridRange.getValues();
+
+  for (let r = 0; r < cfg.NUM_SUBJECTS; r++) {
+    for (let w = 0; w < cfg.NUM_WEEKS; w++) {
+      const mainCol = w * 2;
+      const overrideCol = mainCol + 1;
+
+      // Skip if override box is checked (manual override)
+      if (grid[r][overrideCol] === true) continue;
+
+      const key = `${phaseRow[mainCol]}_${typeRow[mainCol]}_${subjects[r]}`;
+      grid[r][mainCol] = Boolean(curriculum[key]);
+    }
+  }
+
+  gridRange.setValues(grid);
+}
+
+/************************************
+ DAILY POPULATION (Fixed Abbreviations + Full Two-Week Support)
+************************************/
+function populateDaily(weekly, daily, curriculum, specificSubjects = null) {
+  const cfg = CONFIG;
+  const dates = getTwoWeekDates();
+  writeDailyHeaders(daily, dates);
+
+  const settings = ensureSettingsSheet();
+  const phaseStart = new Date(settings.getRange(PHASE_START_CELL).getValue());
+  const currentSunday = getCurrentSunday();
+  const weeksPassed = Math.floor((currentSunday - phaseStart) / (1000*60*60*24*7));
+  const currentWeekInPhase = weeksPassed % cfg.NUM_WEEKS;
+
+  const weeklyData = weekly.getRange(cfg.WEEKLY.SUBJECT_ROW, cfg.WEEKLY.START_COL, cfg.NUM_SUBJECTS, cfg.NUM_WEEKS * 2).getValues();
+  const subjects = daily.getRange(cfg.DAILY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1).getValues().flat();
+  const phaseRow = weekly.getRange(1, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2).getValues()[0];
+  const typeRow = weekly.getRange(3, cfg.WEEKLY.START_COL, 1, cfg.NUM_WEEKS * 2).getValues()[0];
+
+  const rowsToProcess = specificSubjects
+    ? specificSubjects.map(name => subjects.findIndex(s => s === name)).filter(i => i >= 0)
+    : Array.from({ length: cfg.NUM_SUBJECTS }, (_, i) => i);
+
+  const durationGrid = Array.from({ length: rowsToProcess.length }, () => Array(14).fill(""));
+
+  const abbreviationSubjects = ["Babbel", "Duolingo", "Spanish Book Output"];
+
+  rowsToProcess.forEach((rIndex, idx) => {
+    let anyActive = false;
+
+    for (let w = 0; w < 2; w++) { // two-week loop
+      const globalWeekIndex = (currentWeekInPhase + w) % cfg.NUM_WEEKS;
+      const weeklyCol = globalWeekIndex * 2;
+      if (!weeklyData[rIndex][weeklyCol]) continue;
+
+      const key = `${phaseRow[weeklyCol]}_${typeRow[weeklyCol]}_${subjects[rIndex]}`;
+      const rule = curriculum[key];
+      if (!rule) continue;
+
+      let lessons = 0;
+      if (abbreviationSubjects.includes(subjects[rIndex]) && rule.focus) {
+        const match = rule.focus.match(/^(\d+)/);
+        if (match) lessons = Number(match[1]);
+      }
+
+      for (let d = 0; d < 7; d++) {
+        const i = w * 7 + d;
+        const day = dates[i].toLocaleDateString("en-US", { weekday: "short" }).toLowerCase();
+        if (!rule.days.includes("everyday") && !rule.days.includes(day)) continue;
+
+        let display = rule.minutes > 0 ? String(rule.minutes) : "";
+        if (lessons > 0) display += ` (L${lessons})`;
+
+        durationGrid[idx][i] = display;
+        anyActive = true;
+      }
+    }
+
+    const rowNumber = cfg.DAILY.SUBJECT_ROW + rIndex;
+    if (anyActive) {
+      daily.showRows(rowNumber);
+    } else {
+      daily.hideRows(rowNumber);
+      cfg.DAILY.CHECKBOX_COLS.forEach(c => daily.getRange(rowNumber, c).clearContent().clearDataValidations());
+      cfg.DAILY.DURATION_COLS.forEach(d => daily.getRange(rowNumber, d).clearContent());
+    }
+  });
+
+  const checkboxRule = SpreadsheetApp.newDataValidation().requireCheckbox().build();
+
+  rowsToProcess.forEach((rIndex, idx) => {
+    const rowNumber = cfg.DAILY.SUBJECT_ROW + rIndex;
+    for (let i = 0; i < 14; i++) {
+      const dCol = cfg.DAILY.DURATION_COLS[i];
+      const cCol = cfg.DAILY.CHECKBOX_COLS[i];
+
+      daily.getRange(rowNumber, dCol).setValue(durationGrid[idx][i]);
+
+      const cell = daily.getRange(rowNumber, cCol);
+      if (!durationGrid[idx][i]) {
+        cell.clearContent().clearDataValidations();
+      } else {
+        cell.setDataValidation(checkboxRule);
+        if (cell.getValue() !== true) cell.setValue(false);
+      }
+    }
+  });
+
+}
+
+/************************************
+ HELPER: refresh only specific subjects
+************************************/
+function refreshDailyForSubjects(subjectList) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const weekly = ss.getSheetByName("Weekly_Plan");
+  const daily = ss.getSheetByName("Daily_Planner");
+  const curriculum = ss.getSheetByName("Curriculum");
+  if (!weekly || !daily || !curriculum) return;
+
+  const curriculumMap = getCurriculumMap(curriculum);
+  populateDaily(weekly, daily, curriculumMap, subjectList);
+}
+/************************************
+ ON EDIT (SINGLE AUTHORITATIVE VERSION)
+************************************/
+function onEdit(e) {
+  if (!e) return;
+
+  const sheet = e.range.getSheet();
+
+  // ✅ MOBILE REFRESH BUTTON (Today!E1)
+  if (sheet.getName() === "Today" && e.range.getA1Notation() === "E1") {
+    // Only react when user turns it ON
+    if (String(e.value) !== "TRUE") return;
+
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(5000)) return;
+
+    try {
+      // Do the refresh work
+      refreshTodayView();
+
+      // Reset the checkbox (acts like a button)
+      e.range.setValue(false);
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
+    return;
+  }
+
+  // ...keep the rest of your onEdit exactly the same below...
+}
+function onEdit(e) {
+  if (!e) return;
+
+  const sheet = e.range.getSheet();
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+  const cfg = CONFIG;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // -------- TODAY → DAILY --------
+  if (sheet.getName() === "Today") {
+    syncTodayToDaily(e);
+    scheduleStreakUpdate();
+    return;
+  }
+
+
+    // -------- DAILY → TODAY --------
+  if (sheet.getName() === "Daily_Planner") {
+    syncDailyToToday(e);
+
+    if (
+      cfg.DAILY.CHECKBOX_COLS.includes(col) ||
+      cfg.DAILY.DURATION_COLS.includes(col)
+    ) {
+      scheduleStreakUpdate();
+
+      if (cfg.DAILY.DURATION_COLS.includes(col)) {
+        refreshTodayView();
+      }
+    }
+    return;
+  }
+
+  // -------- WEEKLY --------
+  if (sheet.getName() === "Weekly_Plan") {
+    if (row >= cfg.WEEKLY.SUBJECT_ROW) {
+      const weekly = sheet;
+      const curriculumSheet = ss.getSheetByName("Curriculum");
+      const curriculum = getCurriculumMap(curriculumSheet);
+      const subjectName = sheet.getRange(row, 1).getValue();
+
+      const startCol = cfg.WEEKLY.START_COL;
+      const overrideCols = Array.from(
+        { length: cfg.NUM_WEEKS },
+        (_, i) => startCol + 1 + i * 2
+      );
+
+      if (overrideCols.includes(col)) {
+        autoFillWeekly(weekly, curriculum);
+        refreshDailyForSubjects([subjectName]);
+        refreshTodayView();
+        return;
+      }
+
+      if (col >= startCol && col < startCol + cfg.NUM_WEEKS * 2) {
+        refreshDailyForSubjects([subjectName]);
+        refreshTodayView();
+        return;
+      }
+    }
+
+    if (row <= 3) {
+      refreshAll();
+      return;
+    }
+  }
+
+  // -------- CURRICULUM --------
+  if (sheet.getName() === "Curriculum") {
+    refreshAll();
+    return;
+  }
+}
+
+
+/************************************
+🔥 STREAK SYSTEM (With Mobile + Desktop Motivation)
+************************************/
+
+function scheduleStreakUpdate() {
+  const props = PropertiesService.getScriptProperties();
+  const now = Date.now();
+
+  props.setProperty("LAST_STREAK_EDIT", String(now));
+
+  // Run delayed check
+  Utilities.sleep(800); // wait 0.8s
+
+  const last = Number(props.getProperty("LAST_STREAK_EDIT"));
+
+  // If no newer edit happened → safe to update
+  if (Date.now() - last >= 750) {
+    updateStreaksOnce();
+  }
+}
+
+function updateStreaksOnce() {
+  syncStreakHistory();
+  writeDailyStreaks();
+  writeDashboardStreak();
+  writeLongestStreakEver();
+  writeStreakMotivation();
+}
+
+
+function normalizeDate(value) {
+  if (!value) return null;
+
+  let d;
+
+  if (value instanceof Date) {
+    d = new Date(value);
+  } else {
+    d = new Date(String(value));
+  }
+
+  if (isNaN(d.getTime())) return null;
+
+  d.setHours(0,0,0,0);
+  return d;
+}
+
+/**
+ * Sync visible Daily_Planner completion → StreakHistory
+ */
+function syncStreakHistory() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  const history = ss.getSheetByName("StreakHistory");
+  if (!daily || !history) return;
+
+  const DATE_ROW = 1;
+  const COMPLETION_ROW = CONFIG.DAILY.COMPLETION_ROW;
+  const lastRow = history.getLastRow();
+
+  const existing = lastRow > 1
+    ? history.getRange(2,1,lastRow-1,2).getValues()
+    : [];
+
+  const streakMap = {};
+
+  existing.forEach(([d,val]) => {
+    const nd = normalizeDate(d);
+    if (nd && val === 1) streakMap[nd.getTime()] = nd;
+  });
+
+  CONFIG.DAILY.CHECKBOX_COLS.forEach(col => {
+    const date = normalizeDate(daily.getRange(DATE_ROW, col).getValue());
+    if (!date) return;
+
+    const completion = Number(
+      daily.getRange(COMPLETION_ROW, col).getValue()
+    );
+
+    const key = date.getTime();
+
+    if (completion >= 0.66) streakMap[key] = date;
+    else delete streakMap[key];
+  });
+
+  if (lastRow > 1) {
+    history.getRange(2,1,lastRow-1,2).clearContent();
+  }
+
+  const rows = Object.values(streakMap)
+    .sort((a,b)=>a-b)
+    .map(d => [d,1]);
+
+  if (rows.length) {
+    history.getRange(2,1,rows.length,2).setValues(rows);
+  }
+
+  recomputeStreaks();
+}
+
+/**
+ * Recalculate consecutive streak counts
+ */
+function recomputeStreaks() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const history = ss.getSheetByName("StreakHistory");
+  const lastRow = history?.getLastRow() || 0;
+  if (lastRow <= 1) return;
+
+  const data = history.getRange(2,1,lastRow-1,2).getValues();
+
+  let prev = null;
+  let streak = 0;
+
+  const out = [];
+
+  data.forEach(([d, ok]) => {
+    const date = normalizeDate(d);
+
+    if (!date || ok !== 1) {
+      streak = 0;
+      out.push([""]);
+      prev = null;
+      return;
+    }
+
+    if (prev && (date - prev)/86400000 !== 1) {
+      streak = 0;
+    }
+
+    streak++;
+    out.push([streak]);
+    prev = date;
+  });
+
+  history.getRange(2,3,out.length,1).setValues(out);
+
+}
+
+/**
+ * Daily planner streak display
+ */
+function writeDailyStreaks() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  const history = ss.getSheetByName("StreakHistory");
+
+  if (!daily || !history) return;
+
+  const STREAK_ROW = CONFIG.DAILY.COMPLETION_ROW + 1;
+  const DATE_ROW = 1;
+
+  const lastRow = history.getLastRow();
+  if (lastRow <= 1) return;
+
+  const data = history.getRange(2,1,lastRow-1,3).getValues();
+
+  const map = {};
+
+  data.forEach(([d,,s]) => {
+    const nd = normalizeDate(d);
+    if (nd && s) map[nd.getTime()] = s;
+  });
+
+  CONFIG.DAILY.CHECKBOX_COLS.forEach(col => {
+    const date = normalizeDate(
+      daily.getRange(DATE_ROW, col).getValue()
+    );
+
+    const cell = daily.getRange(STREAK_ROW, col);
+
+    if (!date || !map[date.getTime()]) {
+      cell.clearContent().setFontColor("#999999");
+      return;
+    }
+
+    const streak = Math.trunc(map[date.getTime()]);
+    const intensity = Math.min(220, 80 + streak * 15);
+
+    const color = `rgb(${intensity}, ${Math.floor(intensity*0.45)}, 0)`;
+
+    cell
+      .setValue(`🔥 ${streak}`)
+      .setFontColor(color)
+      .setFontWeight("bold");
+  });
+}
+
+/**
+ * Dashboard streak display
+ */
+function writeDashboardStreak() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dash = ss.getSheetByName("Dashboard");
+  const history = ss.getSheetByName("StreakHistory");
+
+  const lastRow = history?.getLastRow() || 0;
+  if (!dash || lastRow <= 1) return;
+
+  const streak = Math.trunc(
+    history.getRange(lastRow,3).getValue() || 0
+  );
+
+  const cell = dash.getRange("B2");
+
+  if (streak <= 0) {
+    cell.setValue("—").setFontColor("#999999");
+    return;
+  }
+
+  const intensity = Math.min(220, 80 + streak * 15);
+
+  const color = `rgb(${intensity}, ${Math.floor(intensity*0.45)}, 0)`;
+
+  cell
+    .setValue(`🔥 ${streak}`)
+    .setFontColor(color)
+    .setFontWeight("bold");
+}
+
+/**
+ * Longest streak ever
+ */
+function writeLongestStreakEver() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const history = ss.getSheetByName("StreakHistory");
+  const dash = ss.getSheetByName("Dashboard");
+
+  if (!history || !dash) return;
+
+  const lastRow = history.getLastRow();
+
+  if (lastRow <= 1) {
+    dash.getRange("B3").setValue("—");
+    return;
+  }
+
+  const streaks = history
+    .getRange(2,3,lastRow-1,1)
+    .getValues()
+    .flat()
+    .filter(v => typeof v === "number" && v > 0);
+
+  if (!streaks.length) {
+    dash.getRange("B3").setValue("—");
+    return;
+  }
+
+  const max = Math.max(...streaks);
+
+  const intensity = Math.min(220, 80 + max * 12);
+
+  const color = `rgb(${intensity}, ${Math.floor(intensity*0.45)}, 0)`;
+
+  dash
+    .getRange("B3")
+    .setValue(`🏆 ${max}`)
+    .setFontWeight("bold")
+    .setFontColor(color);
+}
+
+/**
+ * ⭐ MOTIVATION SYSTEM (Desktop + Mobile)
+ */
+function writeStreakMotivation() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dash = ss.getSheetByName("Dashboard");
+  const history = ss.getSheetByName("StreakHistory");
+
+  if (!dash || !history) return;
+
+  const lastRow = history.getLastRow();
+
+  let streak = 0;
+
+  if (lastRow > 1) {
+    streak = Number(
+      history.getRange(lastRow,3).getValue()
+    ) || 0;
+  }
+
+  let message = "";
+
+  if (streak <= 0) {
+    message = "🚀 Start today. One win builds momentum.";
+  } else {
+    const next = streak + 1;
+
+    const phrases = [
+      "Stay locked in.",
+      "You're building something real.",
+      "Momentum is on your side.",
+      "Keep stacking wins.",
+      "Don't break the chain.",
+      "Future you is proud."
+    ];
+
+    const pick = phrases[Math.floor(Math.random()*phrases.length)];
+
+    message = `🔥 ${streak} days strong — Finish Day ${next}. ${pick}`;
+  }
+
+  // Write to Dashboard A6 (mobile-safe)
+  const cell = dash.getRange("A6");
+
+  cell
+    .setValue(message)
+    .setFontWeight("bold")
+    .setFontSize(16); // ✅ LOCKED SIZE
+}
+
+/************************************
+📱 TODAY VIEW (PRODUCTION-READY)
+************************************/
+
+/**
+ * Refresh Today sheet from Daily_Planner - Full layout + live completion
+ */
+function refreshTodayView() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const todaySheet = ss.getSheetByName("Today");
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!todaySheet || !daily) return;
+
+  const cfg = CONFIG;
+  const SUBJECT_ROW = cfg.DAILY.SUBJECT_ROW;
+  const NUM_SUBJECTS = cfg.NUM_SUBJECTS;
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  let dayIndex = -1;
+  for (let i = 0; i < cfg.DAILY.CHECKBOX_COLS.length; i++) {
+    const val = daily.getRange(1, cfg.DAILY.CHECKBOX_COLS[i]).getValue();
+    let d = val instanceof Date ? new Date(val) : new Date(val);
+    if (!isNaN(d.getTime())) {
+      d.setHours(0,0,0,0);
+      if (d.getTime() === today.getTime()) {
+        dayIndex = i;
+        break;
+      }
+    }
+  }
+
+  // Clear only dynamic area (keeps headers/summary from flickering too much)
+  todaySheet.getRange("A3:C100").clearContent().clearDataValidations();
+
+  if (dayIndex === -1) {
+    todaySheet.getRange("A1").setValue("❌ No schedule for today").setFontSize(18).setFontWeight("bold");
+    return;
+  }
+
+  const checkboxCol = cfg.DAILY.CHECKBOX_COLS[dayIndex];
+  const durationCol = cfg.DAILY.DURATION_COLS[dayIndex];
+
+  // Date header
+  const label = today.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+  todaySheet.getRange("A1").setValue(`📅 ${label}`).setFontSize(22).setFontWeight("bold");
+
+  // Column headers
+  const hr = 2;
+  todaySheet.getRange(hr,1).setValue("Subject");
+  todaySheet.getRange(hr,2).setValue("✓");
+  todaySheet.getRange(hr,3).setValue("Mins");
+  todaySheet.getRange(`A${hr}:C${hr}`)
+    .setFontSize(16).setFontWeight("bold").setBackground("#f0f0f0")
+    .setHorizontalAlignment("center");
+  todaySheet.getRange(`A${hr}`).setHorizontalAlignment("left");
+  todaySheet.getRange(`C${hr}`).setHorizontalAlignment("right");
+
+  // Read today's data
+  const subjects = daily.getRange(SUBJECT_ROW,1,NUM_SUBJECTS,1).getValues().flat();
+  const checks   = daily.getRange(SUBJECT_ROW,checkboxCol,NUM_SUBJECTS,1).getValues().flat();
+  const durs     = daily.getRange(SUBJECT_ROW,durationCol,NUM_SUBJECTS,1).getValues().flat();
+
+  const rows = [];
+  let totalMin = 0, completed = 0, active = 0;
+
+  for (let i = 0; i < subjects.length; i++) {
+    if (!subjects[i] || !durs[i]) continue;  // Skip inactive/hidden
+    const checked = checks[i] === true;
+    rows.push([subjects[i], checked, durs[i]]);
+    active++;
+    if (checked) completed++;
+    const m = parseInt(String(durs[i]).match(/^(\d+)/)?.[1] || 0);
+    totalMin += m;
+  }
+
+  const startRow = cfg.TODAY.START_DATA_ROW;
+
+  if (rows.length === 0) {
+    todaySheet.getRange(startRow,1).setValue("🎉 Rest Day!").setFontSize(18).setFontWeight("bold");
+  } else {
+    todaySheet.getRange(startRow,1,rows.length,3).setValues(rows);
+    todaySheet.getRange(startRow,1,rows.length,1).setFontSize(12).setFontWeight("bold");
+    todaySheet.getRange(startRow,3,rows.length,1).setFontSize(12).setFontWeight("bold").setHorizontalAlignment("left");
+
+    const cbRange = todaySheet.getRange(startRow,2,rows.length,1);
+    cbRange.setDataValidation(SpreadsheetApp.newDataValidation().requireCheckbox().build())
+           .setFontSize(22).setHorizontalAlignment("center");
+
+    for (let r = startRow; r < startRow + rows.length; r++) {
+      todaySheet.setRowHeight(r, 42);
+    }
+  }
+
+  const totalRow = startRow + rows.length;
+
+  // Total Time
+  todaySheet.getRange(totalRow,1).setValue("⏱ Total Time").setFontSize(20).setFontWeight("bold");
+  todaySheet.getRange(totalRow,3).setValue(totalMin + " min").setFontSize(20).setFontWeight("bold").setHorizontalAlignment("right");
+
+  // Completion % (initial value + live formula)
+  const compRow = totalRow + 1;
+  let compText = "—";
+  let formula = "";
+  if (active > 0) {
+    compText = Math.round(completed / active * 100) + "%";
+    const cbRangeStr = `B${startRow}:B${startRow + rows.length - 1}`;
+    formula = `=IFERROR(ROUND(100 * COUNTIF(${cbRangeStr}, TRUE) / COUNTA(${cbRangeStr}), 0) & "%", "—")`;
+  }
+  todaySheet.getRange(compRow,1).setValue("✓ Completion").setFontSize(18).setFontWeight("bold");
+  todaySheet.getRange(compRow,3).setValue(compText).setFormula(formula).setFontSize(18).setFontWeight("bold").setHorizontalAlignment("right");
+
+  // Current Streak
+  const streakRow = compRow + 1;
+  let streakText = "—";
+  const history = ss.getSheetByName("StreakHistory");
+  if (history && history.getLastRow() > 1) {
+    const val = history.getRange(history.getLastRow(), 3).getValue();
+    if (val > 0) streakText = `🔥 ${Math.trunc(val)}`;
+  }
+  todaySheet.getRange(streakRow,1).setValue("🔥 Current Streak").setFontSize(17).setFontWeight("bold");
+  todaySheet.getRange(streakRow,3).setValue(streakText).setFontSize(20).setFontWeight("bold").setHorizontalAlignment("right");
+}
+
+/**
+ * Today checkbox change → update Daily_Planner
+ */
+function syncTodayToDaily(e) {
+  if (!e) return;
+  const sheet = e.range.getSheet();
+  if (sheet.getName() !== "Today") return;
+
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+  const cfg = CONFIG;
+
+  if (row < cfg.TODAY.START_DATA_ROW || col !== cfg.TODAY.CHECKBOX_COL) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!daily) return;
+
+  const subject = sheet.getRange(row, cfg.TODAY.SUBJECT_COL).getValue();
+  if (!subject) return;
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  let dayIndex = -1;
+  for (let i = 0; i < cfg.DAILY.CHECKBOX_COLS.length; i++) {
+    const val = daily.getRange(1, cfg.DAILY.CHECKBOX_COLS[i]).getValue();
+    let d = val instanceof Date ? new Date(val) : new Date(val);
+    if (!isNaN(d.getTime())) {
+      d.setHours(0,0,0,0);
+      if (d.getTime() === today.getTime()) {
+        dayIndex = i;
+        break;
+      }
+    }
+  }
+  if (dayIndex === -1) return;
+
+  const subjects = daily.getRange(cfg.DAILY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1).getValues().flat();
+  const index = subjects.indexOf(subject);
+  if (index < 0) return;
+
+  const dailyRow = cfg.DAILY.SUBJECT_ROW + index;
+  const cbCol = cfg.DAILY.CHECKBOX_COLS[dayIndex];
+
+  daily.getRange(dailyRow, cbCol).setValue(e.range.getValue());
+  SpreadsheetApp.flush();
+}
+
+/**
+ * Daily_Planner checkbox change (today's column) → update Today
+ */
+function syncDailyToToday(e) {
+  if (!e) return;
+  const sheet = e.range.getSheet();
+  if (sheet.getName() !== "Daily_Planner") return;
+
+  const row = e.range.getRow();
+  const col = e.range.getColumn();
+  const cfg = CONFIG;
+
+  if (row < cfg.DAILY.SUBJECT_ROW || !cfg.DAILY.CHECKBOX_COLS.includes(col)) return;
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const todaySheet = ss.getSheetByName("Today");
+  if (!todaySheet) return;
+
+  const subject = sheet.getRange(row, 1).getValue();
+  if (!subject) return;
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  let dayIndex = -1;
+  for (let i = 0; i < cfg.DAILY.CHECKBOX_COLS.length; i++) {
+    const checkCol = cfg.DAILY.CHECKBOX_COLS[i];
+    const val = sheet.getRange(1, checkCol).getValue();
+    let d = val instanceof Date ? new Date(val) : new Date(val);
+    if (!isNaN(d.getTime())) {
+      d.setHours(0,0,0,0);
+      if (d.getTime() === today.getTime()) {
+        dayIndex = i;
+        break;
+      }
+    }
+  }
+  if (dayIndex === -1 || col !== cfg.DAILY.CHECKBOX_COLS[dayIndex]) return;
+
+  const startRow = cfg.TODAY.START_DATA_ROW;
+  const subjectsInToday = todaySheet.getRange(startRow, 1, 50, 1).getValues().flat(); // buffer rows
+
+  let targetRow = -1;
+  for (let i = 0; i < subjectsInToday.length; i++) {
+    if (subjectsInToday[i] === subject) {
+      targetRow = startRow + i;
+      break;
+    }
+  }
+  if (targetRow === -1) return;
+
+  todaySheet.getRange(targetRow, cfg.TODAY.CHECKBOX_COL).setValue(e.range.getValue());
+  SpreadsheetApp.flush();  // Updates live completion % formula
+}
+
+
+/**
+ * Init Today view
+ */
+function initTodayView() {
+  refreshTodayView();
+}
+
+function doPost(e) {
+  // 1) Parse raw safely
+  const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
+  let data = {};
+  try {
+    data = JSON.parse(raw);
+  } catch (err) {
+    // Can't even trust ss open if JSON is broken, just return
+    return ContentService.createTextOutput("BAD_JSON").setMimeType(ContentService.MimeType.TEXT);
+  }
+
+  // 2) Security + inputs
+  if (data.token !== WEBHOOK_TOKEN) {
+    return ContentService.createTextOutput("DENY").setMimeType(ContentService.MimeType.TEXT);
+  }
+
+  const subjectIn = String(data.subject || "").trim();
+  if (!subjectIn) {
+    return ContentService.createTextOutput("NO_SUBJECT").setMimeType(ContentService.MimeType.TEXT);
+  }
+
+  const checked = parseBool_(data.checked);
+
+  // 3) ✅ DEDUPE FIRST (fast, no sheet access)
+  const cache = CacheService.getScriptCache();
+  // Use script timezone here; doesn't require opening spreadsheet
+  const day = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd");
+  const dk = `DEDUP|${day}|${subjectIn.toLowerCase()}|${checked ? "1" : "0"}`;
+
+  if (cache.get(dk)) {
+    // Second hit exits immediately — this is what makes it feel fast
+    return ContentService.createTextOutput("DUP").setMimeType(ContentService.MimeType.TEXT);
+  }
+  cache.put(dk, "1", 15); // 15s window (bigger than before)
+
+  // 4) Queue write (only once)
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const q = ss.getSheetByName("WebhookQueue");
+  if (!q) {
+    return ContentService.createTextOutput("NO_QUEUE").setMimeType(ContentService.MimeType.TEXT);
+  }
+
+  q.appendRow([new Date(), subjectIn, checked ? "TRUE" : "FALSE", "NEW"]);
+
+  // 5) Return immediately
+  return ContentService.createTextOutput("OK").setMimeType(ContentService.MimeType.TEXT);
+}
+
+
+function processWebhookQueue() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const q = ss.getSheetByName("WebhookQueue");
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!q || !daily) return;
+
+  const lastRow = q.getLastRow();
+  if (lastRow < 2) return;
+
+  // Read queue
+  const rows = q.getRange(2, 1, lastRow - 1, 3).getValues();
+
+  // Clear queue immediately (prevents re-processing)
+  q.getRange(2, 1, lastRow - 1, 3).clearContent();
+
+  // Keep only the latest value per subject (so spam collapses to 1 action)
+  const latest = {};
+  rows.forEach(([ts, subj, chk]) => {
+    const s = String(subj || "").trim();
+    if (!s) return;
+    latest[s] = String(chk || "");
+  });
+
+  // Find today column once
+  const dayIndex = findTodayIndexFromDaily_(ss, daily);
+  if (dayIndex === -1) {
+    logWebhook_(ss, { status: "ERR", message: "Queue processed but no today column found" });
+    return;
+  }
+
+  const cfg = CONFIG;
+  const cbCol = cfg.DAILY.CHECKBOX_COLS[dayIndex];
+  const durCol = cfg.DAILY.DURATION_COLS[dayIndex];
+
+  // Load subject list once
+  const subjects = daily.getRange(cfg.DAILY.SUBJECT_ROW, 1, cfg.NUM_SUBJECTS, 1).getValues().flat();
+  const subjectsNorm = subjects.map(s => String(s || "").trim().toLowerCase());
+
+  // Apply updates
+  Object.entries(latest).forEach(([subjectIn, chk]) => {
+    const checked = String(chk).toUpperCase() === "TRUE";
+    const idx = subjectsNorm.indexOf(String(subjectIn).trim().toLowerCase());
+    if (idx === -1) return;
+
+    const r = cfg.DAILY.SUBJECT_ROW + idx;
+
+    // Only write if active today
+    const durVal = daily.getRange(r, durCol).getValue();
+    if (!durVal) return;
+
+    daily.getRange(r, cbCol).setValue(checked);
+  });
+
+  // Heavy stuff only ONCE per batch
+  updateStreaksOnce();
+  refreshTodayView();
+}
+
+function processWebhookQueue() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const q = ss.getSheetByName("WebhookQueue");
+  const daily = ss.getSheetByName("Daily_Planner");
+  if (!q || !daily) return;
+
+  const lastRow = q.getLastRow();
+  if (lastRow < 2) return;
+
+  // Pull up to 30 queued items at once
+  const num = Math.min(30, lastRow - 1);
+  const rows = q.getRange(2, 1, num, 4).getValues(); // [time, subject, checked, status]
+
+  // Find today column once
+  const dayIndex = findTodayIndexFromDaily_(ss, daily);
+  if (dayIndex === -1) return;
+
+  const cbCol = CONFIG.DAILY.CHECKBOX_COLS[dayIndex];
+  const durCol = CONFIG.DAILY.DURATION_COLS[dayIndex];
+
+  const subjects = daily
+    .getRange(CONFIG.DAILY.SUBJECT_ROW, 1, CONFIG.NUM_SUBJECTS, 1)
+    .getValues()
+    .flat();
+  const normSubjects = subjects.map(norm_);
+
+  const toDelete = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const [ts, subject, checkedStr, status] = rows[i];
+    if (status && status !== "NEW") continue;
+
+    const idx = normSubjects.indexOf(norm_(subject));
+    if (idx === -1) {
+      // mark bad
+      q.getRange(2 + i, 4).setValue("ERR_SUBJECT");
+      continue;
+    }
+
+    const r = CONFIG.DAILY.SUBJECT_ROW + idx;
+
+    // Only write if active today
+    const durVal = daily.getRange(r, durCol).getValue();
+    if (!durVal) {
+      q.getRange(2 + i, 4).setValue("SKIP_INACTIVE");
+      continue;
+    }
+
+    const checked = parseBool_(checkedStr);
+    daily.getRange(r, cbCol).setValue(checked);
+    q.getRange(2 + i, 4).setValue("DONE");
+    toDelete.push(2 + i);
+  }
+
+  // Optional cleanup: delete DONE rows in one go (bottom-up)
+  for (let j = toDelete.length - 1; j >= 0; j--) {
+    q.deleteRow(toDelete[j]);
+  }
+
+  // Streak updates (run once per batch)
+  updateStreaksOnce();
+}
+function installDailyTodayRefreshTrigger() {
+  // remove duplicates
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === "dailyMidnightRoll") ScriptApp.deleteTrigger(t);
+  });
+
+  ScriptApp.newTrigger("dailyMidnightRoll")
+    .timeBased()
+    .everyDays(1)
+    .atHour(0)
+    .nearMinute(5)
+    .create();
+}
+
+function dailyMidnightRoll() {
+  refreshTodayView();
+  updateStreaksOnce(); // optional: keeps dashboard synced too
+}
+function refreshTodayNow() {
+  refreshTodayView();
+  updateStreaksOnce(); // optional
+}
